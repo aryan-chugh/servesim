@@ -3,7 +3,8 @@
 import argparse
 import sys
 
-from .engine import CostModel, simulate
+from .cluster import ROUTERS, simulate_cluster
+from .engine import CostModel
 from .metrics import summarise
 from .policies import POLICIES
 from .workload import load_trace, synthetic
@@ -38,6 +39,8 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--trace", help="CSV of TIMESTAMP, ContextTokens, GeneratedTokens (compare)")
     parser.add_argument("--policy", action="append", choices=list(POLICIES), help="repeat to pick several")
+    parser.add_argument("--replicas", type=int, default=1, help="identical servers behind a router")
+    parser.add_argument("--router", choices=list(ROUTERS), default="round-robin")
     parser.add_argument("--kv-capacity", type=int, default=32000)
     parser.add_argument("--max-batch", type=int, default=128)
     parser.add_argument("--chunk", type=int, default=512)
@@ -53,7 +56,9 @@ def main(argv=None):
     policies = args.policy or list(POLICIES)
 
     def run(policy):
-        return lambda requests: simulate(requests, policy, cost, args.kv_capacity, args.max_batch, args.chunk)
+        return lambda requests: simulate_cluster(
+            requests, policy, args.replicas, args.router, cost, args.seed,
+            kv_capacity=args.kv_capacity, max_batch=args.max_batch, chunk=args.chunk)
 
     def make(rate):
         return synthetic(args.requests, rate, args.seed, args.burstiness)
@@ -74,8 +79,8 @@ def main(argv=None):
                   f"{args.slo_tpot * 1000:.0f}ms per token ({args.requests} requests, burstiness {args.burstiness})\n")
             print(f"{'policy':<15}{'requests/s':>11}{'tokens/s':>10}{'cost per 1M output tokens':>28}")
             for name in policies:
-                rate, tokens = capacity(make, run(name), args.slo_ttft, args.slo_tpot)
-                price = f"{args.gpu_price / (tokens * 3600) * 1e6:.2f}" if tokens else "never met"
+                rate, tokens = capacity(make, run(name), args.slo_ttft, args.slo_tpot, high=64.0 * args.replicas)
+                price = f"{args.gpu_price * args.replicas / (tokens * 3600) * 1e6:.2f}" if tokens else "never met"
                 print(f"{name:<15}{rate:>11.2f}{tokens:>10.0f}{price:>28}")
     except (OSError, ValueError, KeyError) as error:
         sys.exit(f"servesim: {error}")

@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 
-from servesim import CostModel, Request, load_trace, simulate, synthetic
+from servesim import ROUTERS, CostModel, Request, load_trace, simulate, simulate_cluster, synthetic
 from servesim.metrics import percentile, summarise, tpot, ttft
 from servesim.policies import POLICIES
 
@@ -80,6 +80,40 @@ class Policies(unittest.TestCase):
         first = simulate(synthetic(200, 5.0, seed=9))
         again = simulate(synthetic(200, 5.0, seed=9))
         self.assertEqual([s.finish for s in first.states], [s.finish for s in again.states])
+
+
+class Cluster(unittest.TestCase):
+    def setUp(self):
+        self.requests = synthetic(400, 12.0, seed=2)
+
+    def test_one_replica_is_the_plain_simulation(self):
+        plain = simulate(self.requests, "chunked")
+        one = simulate_cluster(self.requests, "chunked", replicas=1)
+        self.assertEqual([ttft(s) for s in plain.states], [ttft(s) for s in one.states])
+
+    def test_every_request_finishes_under_every_router(self):
+        for router in ROUTERS:
+            result = simulate_cluster(self.requests, "chunked", replicas=3, router=router)
+            self.assertEqual(len(result.states), len(self.requests), msg=router)
+            self.assertTrue(all(s.finished for s in result.states), msg=router)
+
+    def test_round_robin_splits_evenly(self):
+        where = ROUTERS["round-robin"](self.requests, 4)
+        self.assertEqual([where.count(k) for k in range(4)], [100] * 4)
+
+    def test_least_work_balances_tokens_better_than_random(self):
+        def spread(router):
+            where = ROUTERS[router](self.requests, 4, 0)
+            load = [sum(r.prompt + r.output for r, w in zip(self.requests, where) if w == k)
+                    for k in range(4)]
+            return max(load) - min(load)
+        self.assertLess(spread("least-work"), spread("random"))
+
+    def test_more_replicas_cut_waiting(self):
+        heavy = synthetic(600, 14.0, seed=5)
+        one = summarise(simulate_cluster(heavy, "chunked", replicas=1))["ttft_p99"]
+        three = summarise(simulate_cluster(heavy, "chunked", replicas=3, router="least-work"))["ttft_p99"]
+        self.assertLess(three, one)
 
 
 class Inputs(unittest.TestCase):

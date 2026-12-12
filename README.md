@@ -13,6 +13,7 @@ Pure Python, no dependencies.
 python -m servesim compare --rate 4          # all policies at 4 requests per second
 python -m servesim capacity                  # highest load each policy can carry
 python -m servesim compare --trace t.csv     # replay a trace (TIMESTAMP, ContextTokens, GeneratedTokens)
+python -m servesim capacity --replicas 4 --router least-work   # a fleet behind a router
 python -m unittest discover -s tests -t .    # tests
 ```
 
@@ -27,6 +28,18 @@ python -m unittest discover -s tests -t .    # tests
 
 When the KV cache fills, the newest request is evicted and later reads its prompt and its output so
 far again.
+
+## Routers
+
+With `--replicas N` the same traffic is spread over N identical servers, each running the chosen
+scheduling policy. A router sees each request once, when it arrives, and sends it to one server for
+good.
+
+| Name | What it does |
+|---|---|
+| `round-robin` | Takes the servers in turn |
+| `random` | Picks a server at random |
+| `least-work` | Picks the server that has been given the fewest tokens so far. It knows lengths in advance, so treat it as a bound |
 
 ## What the simulation shows
 
@@ -53,15 +66,30 @@ at which 95% of requests get a first token within 1 s and average under 50 ms pe
 token read, plus 0.15 ms per generating request) uses placeholder values that have not been measured
 on any hardware. Pass `--step-base`, `--per-prefill-token` and `--per-decode` to use your own.
 
+### Across a fleet
+
+`chunked` on bursty traffic (CV 2), same limits, seed 0, capacity as above and the GPU at 2 dollars an hour:
+
+| Servers | Router | Capacity (requests/s) | Cost per 1M output tokens |
+|---|---|---|---|
+| 1 | n/a | 5.8 | 0.51 |
+| 4 | round-robin | 27.6 | 0.47 |
+| 4 | random | 28.0 | 0.46 |
+| 4 | least-work | 30.8 | 0.43 |
+
+Splitting a bursty stream smooths it, so each server sees gentler bursts than one server would.
+Balancing by work adds a further 10% over taking turns.
+
 ## How it is checked
 
 - With one request at a time and a fixed service time, the server is an M/D/1 queue. The simulated
   mean wait is within 5% of the Pollaczek-Khinchine formula.
 - Single-request timings match hand calculations.
 - Every policy finishes every request without exceeding the memory limit.
+- One replica gives the same answer as the plain simulation, every router finishes every request, round-robin splits evenly, and `least-work` balances tokens better than `random`.
 
 ## Next
 
 1. Measure step times on a real engine, fit the cost model, and report the simulator's error.
 2. Replay the public Azure LLM inference traces.
-3. Prefix caching, several replicas with routing, and a shortest-first that cannot starve long requests.
+3. Prefix caching, routers that see live queue depth, and a shortest-first that cannot starve long requests.
