@@ -50,9 +50,16 @@ def main(argv=None):
     parser.add_argument("--step-base", type=float, default=CostModel.base)
     parser.add_argument("--per-prefill-token", type=float, default=CostModel.prefill)
     parser.add_argument("--per-decode", type=float, default=CostModel.decode)
+    parser.add_argument("--per-prefill-step", type=float, default=CostModel.prefill_step,
+                        help="extra time for any step that reads a prompt")
+    parser.add_argument("--per-context-token", type=float, default=CostModel.context,
+                        help="per token a generating request looks back over")
+    parser.add_argument("--per-depth", type=float, default=CostModel.depth,
+                        help="per prompt token read, per token already read before it")
     args = parser.parse_args(argv)
 
-    cost = CostModel(args.step_base, args.per_prefill_token, args.per_decode)
+    cost = CostModel(args.step_base, args.per_prefill_token, args.per_decode, args.per_prefill_step,
+                     args.per_context_token, args.per_depth)
     policies = args.policy or list(POLICIES)
 
     def run(policy):

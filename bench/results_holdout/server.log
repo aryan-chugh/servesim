@@ -1,0 +1,1 @@
+(EngineCore pid=227) INFO 12-29 17:53:15 [kv_cache_utils.py:1200] GPU KV cache size: 309,808 tokens, Maximum concurrency for 10,000 tokens per request: 30.98x

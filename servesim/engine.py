@@ -13,16 +13,29 @@ from .policies import POLICIES
 
 @dataclass(frozen=True)
 class CostModel:
-    """Step time = base + prefill * prompt tokens read + decode * requests generating.
+    """Step time = base + prefill * prompt tokens read + decode * requests generating,
+    plus prefill_step once if the step reads any prompt at all,
+    plus context * the tokens those generating requests look back over,
+    plus depth * (prompt tokens read * how far into their prompt they are).
+
+    The last two matter because every new token attends to all the tokens before it: reading the
+    end of a long prompt costs far more than reading its start.
 
     The defaults are round placeholder values for a mid-sized model, not measurements.
+    bench/fit.py works them out from a real server.
     """
     base: float = 0.008
     prefill: float = 0.00006
     decode: float = 0.00015
+    prefill_step: float = 0.0
+    context: float = 0.0
+    depth: float = 0.0
 
-    def step(self, prefill_tokens, decoding):
-        return self.base + self.prefill * prefill_tokens + self.decode * decoding
+    def step(self, prefill_tokens, decoding, context_tokens=0, read_depth=0.0):
+        fixed = self.base + (self.prefill_step if prefill_tokens else 0.0)
+        reading = self.prefill * prefill_tokens + self.depth * read_depth
+        writing = self.decode * decoding + self.context * context_tokens
+        return fixed + reading + writing
 
 
 class State:
@@ -118,7 +131,9 @@ def simulate(requests, policy="chunked", cost=CostModel(), kv_capacity=32000, ma
         if not reads and not decodes:
             raise RuntimeError("scheduler made no progress")  # would loop for ever
 
-        now += cost.step(sum(tokens for _, tokens in reads), len(decodes))
+        now += cost.step(sum(tokens for _, tokens in reads), len(decodes),
+                         sum(s.reserved for s in decodes),
+                         sum(tokens * (s.done + tokens / 2) for s, tokens in reads))
         steps += 1
         for state in decodes:
             if not state.finished:  # static batches keep finished requests as padding

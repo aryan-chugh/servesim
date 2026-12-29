@@ -56,6 +56,22 @@ def shortest_first(waiting, running, limits):
     return _chunked(waiting, running, limits)
 
 
+AGING = 1000  # one second of waiting is worth this many prompt tokens
+
+
+def aged_priority(arrival, prompt):
+    """Smaller goes first. Short prompts jump the queue, but only by so much: a request that arrived
+    t seconds earlier beats one whose prompt is up to AGING * t tokens shorter, so none starves."""
+    return round(arrival * AGING) + prompt
+
+
+def short_prompt_first(waiting, running, limits):
+    """Chunked prefill, admitting by aged_priority. Unlike shortest-first it uses only what a real
+    server knows on arrival: the prompt's length."""
+    waiting.sort(key=lambda s: (aged_priority(s.request.arrival, s.request.prompt), s.index))
+    return _chunked(waiting, running, limits)
+
+
 def _chunked(waiting, running, limits):
     evicted = _make_room(waiting, running, limits)
     decodes = [s for s in running if not s.reading]
@@ -101,4 +117,5 @@ POLICIES = {
     "prefill-first": prefill_first,
     "chunked": chunked,
     "shortest-first": shortest_first,
+    "short-prompt-first": short_prompt_first,
 }

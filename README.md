@@ -25,6 +25,7 @@ python -m unittest discover -s tests -t .    # tests
 | `prefill-first` | Continuous batching: new requests join at once, and decoding pauses while their prompts are read |
 | `chunked` | Cuts prompts into pieces, so every step both decodes and reads a little ([Sarathi-Serve](https://arxiv.org/abs/2403.02310)) |
 | `shortest-first` | `chunked`, admitting the shortest remaining job first. It knows answer lengths in advance, so treat it as a bound |
+| `short-prompt-first` | `chunked`, admitting short prompts first. Each prompt token counts like 1 ms of arriving later, so long prompts still get their turn. It uses only what a server knows on arrival |
 
 When the KV cache fills, the newest request is evicted and later reads its prompt and its output so
 far again.
@@ -40,6 +41,78 @@ good.
 | `round-robin` | Takes the servers in turn |
 | `random` | Picks a server at random |
 | `least-work` | Picks the server that has been given the fewest tokens so far. It knows lengths in advance, so treat it as a bound |
+
+## How close is it to a real server?
+
+Measured against vLLM 0.36.0 serving Qwen2.5-1.5B-Instruct on one NVIDIA T4 (a free Kaggle GPU).
+
+The first timing model, the three terms above plus a fixed cost for any step that reads a prompt,
+explained 73% of the variation in step times. Two more terms raised that to 99.7%:
+
+| Term | Fitted value | What it is |
+|---|---|---|
+| base | 16.98 ms | every step |
+| any prompt read | 15.1 ms | added once when the step reads a prompt |
+| prompt token read | 82 us | |
+| generating request | 115 us | |
+| context token | 0.85 us | each token a generating request looks back over |
+| read depth | 0.31 us | per prompt token read, per token already read before it |
+
+The last term matters most for long prompts: the end of a long prompt costs far more to read than
+its start, because each new token looks back over every token before it.
+
+### On traffic the model had never seen
+
+The two extra terms were chosen after looking at the first test runs, so those runs cannot judge
+them. The model was then frozen, its predictions written down
+([bench/PREDICTION_HOLDOUT.md](bench/PREDICTION_HOLDOUT.md)), and only then was new traffic sent to
+the server. Average error over five new runs (2,305 requests), including loads and prompt lengths
+not used for fitting:
+
+| | All six terms | Without the last two | Placeholder values |
+|---|---|---|---|
+| Time to first token, median | 10% | 36% | 84% |
+| Time to first token, 99th percentile | 6% | 58% | 93% |
+| Time per later token, median | 8% | 38% | 80% |
+| Time per later token, 99th percentile | 7% | 62% | 91% |
+| Longest pause, 99th percentile | 3% | 77% | 95% |
+
+No single one of the 25 numbers was off by more than 14%. Sending the same traffic twice moved the
+real numbers by under 1%, except time per token at the 99th percentile, which moved 12%.
+
+It is weaker at the edge of what the server can carry. At 100% of maximum load it got the gain from
+`short-prompt-first` about right but put the median and mean waits themselves 22% to 26% too low (99th
+percentile: 5% to 7%), because small errors in step time pile up in the queue.
+
+### Does `short-prompt-first` help on the real server?
+
+Yes, for the wait for the first token. It ran on vLLM's priority scheduling, with each request's
+priority set to its arrival time in milliseconds plus its prompt length.
+
+| Load (share of maximum) | Mean wait, vLLM default | Mean wait, short-prompt-first | Change |
+|---|---|---|---|
+| 90% | 621 ms | 537 ms | 14% shorter |
+| 100% | 2,638 ms | 2,183 ms | 17% shorter |
+| 110% | 2,840 ms | 2,221 ms | 22% shorter |
+
+(Each row is one run on its own traffic, so compare across a row, not down a column.) The price:
+time per later token at the 99th percentile was 3% to 15% worse. Serving short jobs first is an old
+idea; the point here is that at 100% load the simulator predicted the size of the gain before the
+server was asked (20% predicted, 17% real).
+
+### What this does not show
+
+One GPU, one model, a 512-token step budget, no prefix caching, synchronous scheduling, and vLLM's
+Transformers model backend. The values above, the last term above all, may differ on other setups.
+
+### Repeating it
+
+`bench/` holds the harness. `build_kernel.py` packs it into a private Kaggle kernel, `fit.py` fits
+the timing model to a run's step log, and `compare.py` replays the same requests in the simulator.
+
+```
+python bench/compare.py bench/results_holdout    # the holdout table, from the saved measurements
+```
 
 ## What the simulation shows
 
@@ -62,9 +135,10 @@ at which 95% of requests get a first token within 1 s and average under 50 ms pe
 - Shortest-first carries the most load but makes long requests wait. At 9 requests/s its 99th
   percentile time to first token passed two minutes.
 
-**Read these as comparisons, not predictions.** The step-time model (8 ms, plus 0.06 ms per prompt
-token read, plus 0.15 ms per generating request) uses placeholder values that have not been measured
-on any hardware. Pass `--step-base`, `--per-prefill-token` and `--per-decode` to use your own.
+**Read these as comparisons, not predictions.** The tables in this section use the placeholder
+step-time model (8 ms, plus 0.06 ms per prompt token read, plus 0.15 ms per generating request), not
+the measured one above. Pass `--step-base`, `--per-prefill-token`, `--per-decode`,
+`--per-prefill-step`, `--per-context-token` and `--per-depth` (all in seconds) to use your own.
 
 ### Across a fleet
 
@@ -90,6 +164,7 @@ Balancing by work adds a further 10% over taking turns.
 
 ## Next
 
-1. Measure step times on a real engine, fit the cost model, and report the simulator's error.
-2. Replay the public Azure LLM inference traces.
-3. Prefix caching, routers that see live queue depth, and a shortest-first that cannot starve long requests.
+1. Rerun the tables above with the measured timing model.
+2. Measure a second setup (vLLM's native model backend, another GPU) to see which terms carry over.
+3. Replay the public Azure LLM inference traces.
+4. Prefix caching, routers that see live queue depth, and a shortest-first that cannot starve long requests.
